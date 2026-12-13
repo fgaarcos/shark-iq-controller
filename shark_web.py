@@ -82,9 +82,16 @@ _state = {
     "power_mode": None,      # PowerModes: 1=Eco, 0=Normal, 2=Máxima
     "mission_complete": None,
     "docked": None,
+    "charging": None,
+    "status_observed_at": None,
+    "status_stale": True,
+    "rooms_revision": None,
 }
 _state_lock = threading.Lock()
 _schedule_lock = threading.Lock()
+_room_map_lock = threading.RLock()
+_status_read_lock = threading.Lock()
+STATUS_MAX_AGE_S = 75
 
 # ── Bucle asyncio en hilo secundario ─────────────────────────────────────────
 _loop = asyncio.new_event_loop()
@@ -227,7 +234,10 @@ def _finish_active_mission(result="completed", mode=None, error_code=None):
         room_names = _room_display_names(rooms)
         if result == "interrupted":
             title = "Limpieza interrumpida"
-            detail = "La tarea se detuvo y el robot está regresando a la base."
+            if mode == "RETURN_REQUESTED":
+                detail = "Se envió la orden de regreso a la base. La llegada no está confirmada."
+            else:
+                detail = "La tarea se detuvo y el robot está regresando a la base."
             kind = "warning"
             schedule_status = "interrupted"
         elif result == "error":
@@ -416,7 +426,19 @@ def _validate_schedule(data, current=None):
     return {"name": name, "time": time_hm, "days": days, "rooms": rooms, "enabled": enabled}
 
 
-def _execute_room_cleaning(selected):
+def _execute_room_cleaning(selected, expected_revision=None):
+    # Check the same current map that the room adapter will use, including for schedules.
+    with _room_map_lock:
+        current = _load_current_map()
+        if expected_revision is not None and expected_revision != current["revision"]:
+            raise ValueError("Cambió el mapa. Actualizalo y volvé a elegir los ambientes; no se envió la orden.")
+        if (not isinstance(selected, list) or not selected
+                or any(not isinstance(room, str) or room not in current["rooms"] for room in selected)):
+            raise ValueError("Hay ambientes que no figuran en el mapa vigente. No se envió la orden.")
+        return _dispatch_room_cleaning(list(dict.fromkeys(selected)))
+
+
+def _dispatch_room_cleaning(selected):
     vac = _state.get("vacuum")
     if not _state.get("authed") or vac is None:
         raise RuntimeError("La sesión de Shark no está conectada")
@@ -738,9 +760,14 @@ def _resolve_mode(vac):
 
 # ── Actualizar estado global ──────────────────────────────────────────────────
 def _refresh_state():
+    with _status_read_lock:
+        return _read_robot_status()
+
+
+def _read_robot_status():
     vac = _state["vacuum"]
     if vac is None:
-        return
+        return False
     try:
         _run_async(vac.async_update())
         mode_key, mode_text, mode_color, battery = _resolve_mode(vac)
@@ -773,6 +800,7 @@ def _refresh_state():
         docked = _read_bool_property(
             vac, "GET_DockedStatus", "GET_Docked_Status", "DockedStatus"
         )
+        charging = _read_bool_property(vac, "GET_Charging_Status", "Charging_Status")
         # Leer estado de la almohadilla
         mop_attached = None
         try:
@@ -801,12 +829,20 @@ def _refresh_state():
             _state["power_mode"]   = power_mode
             _state["mission_complete"] = mission_complete
             _state["docked"] = docked
-        _sync_active_mission(
-            mode_key, error_code,
-            mission_complete=mission_complete, docked=docked,
-        )
-    except Exception as e:
-        pass
+            _state["charging"] = charging
+            _state["status_observed_at"] = time.time()
+            _state["status_stale"] = False
+        try:
+            _sync_active_mission(
+                mode_key, error_code, mission_complete=mission_complete, docked=docked,
+            )
+        except Exception:
+            app.logger.warning("No se pudo actualizar el seguimiento de la misión")
+        return True
+    except Exception:
+        with _state_lock:
+            _state["status_stale"] = True
+        return False
 
 
 # ── Rutas Flask ───────────────────────────────────────────────────────────────
@@ -1516,17 +1552,24 @@ def api_status():
     vac = _state["vacuum"]
     if vac is None:
         return jsonify({"ok": False, "msg": "No conectado"})
+    with _state_lock:
+        state = dict(_state)
+    observed = state.get("status_observed_at")
+    stale = state.get("status_stale", True) or observed is None or not 0 <= time.time() - observed <= STATUS_MAX_AGE_S
     return jsonify({
         "ok":          True,
-        "mode":        _state.get("mode", "UNKNOWN"),
-        "mode_text":   _state.get("mode_text", "● Desconocido"),
-        "mode_color":  _state.get("mode_color", "#8b949e"),
-        "battery":     _state.get("battery"),
+        "stale":       stale,
+        "observed_at": observed,
+        "mode":        state.get("mode", "UNKNOWN"),
+        "mode_text":   state.get("mode_text", "● Desconocido"),
+        "mode_color":  state.get("mode_color", "#8b949e"),
+        "battery":     state.get("battery"),
         "name":        vac.name,
-        "mop_attached": _state.get("mop_attached"),
-        "power_mode":   _state.get("power_mode"),
-        "mission_complete": _state.get("mission_complete"),
-        "docked": _state.get("docked"),
+        "mop_attached": state.get("mop_attached"),
+        "power_mode":   state.get("power_mode"),
+        "mission_complete": state.get("mission_complete"),
+        "docked": state.get("docked") if not stale else None,
+        "charging": state.get("charging") if not stale else None,
     })
 
 
@@ -1591,7 +1634,7 @@ def api_command(cmd):
         if cmd == "start":
             _create_cleaning_mission("manual", "Limpieza manual", [])
         elif cmd == "dock":
-            _finish_active_mission("interrupted", "RETURN")
+            _finish_active_mission("interrupted", "RETURN_REQUESTED")
         import time; time.sleep(1.5)
         _refresh_state()
         return api_status()
@@ -1625,27 +1668,32 @@ def api_power_mode():
         return jsonify({"ok": False, "msg": str(e)})
 
 
+def _load_current_map():
+    # A failed download must not turn the cached rooms into a fresh map.
+    with _room_map_lock:
+        vac, api = _state["vacuum"], _state["api"]
+        if vac is None or not hasattr(vac, "_dev"):
+            raise ValueError("Mapa no disponible para este modelo")
+        png_bytes, rooms, floor_types = _run_async(_fetch_map(vac, api))
+        if not png_bytes or not rooms:
+            raise ValueError("Shark no devolvió un mapa con ambientes. No se usó el mapa anterior.")
+        carpet = {room for room, kind in (floor_types or {}).items()
+                  if room in rooms and kind and kind != "none"}
+        binding = [getattr(vac._dev, "_floor_id", None), sorted(rooms.items()), sorted(carpet),
+                   hashlib.sha256(png_bytes).hexdigest()]
+        revision = hashlib.sha256(json.dumps(binding, default=str).encode()).hexdigest()
+        with _state_lock:
+            _state.update(map_png=png_bytes, rooms=rooms, map_ts=datetime.now().isoformat(),
+                          carpet_rooms=carpet, rooms_revision=revision)
+        return {"rooms": rooms, "carpet_rooms": sorted(carpet), "revision": revision}
+
+
 @app.route("/api/map", methods=["POST"])
 def api_load_map():
-    """Descarga el mapa del robot y lo sirve como PNG."""
     if not _state["authed"]:
         return jsonify({"ok": False, "msg": "No autenticado"})
-    vac = _state["vacuum"]
-    api = _state["api"]
-    if vac is None or not hasattr(vac, "_dev"):
-        return jsonify({"ok": False, "msg": "Mapa no disponible para este modelo"})
-
     try:
-        png_bytes, rooms, ftypes = _run_async(_fetch_map(vac, api))
-        with _state_lock:
-            _state["map_png"]     = png_bytes
-            _state["rooms"]       = rooms
-            _state["map_ts"]      = datetime.now().isoformat()
-            if ftypes:
-                for rn, ft in ftypes.items():
-                    if ft and ft != "none":
-                        _state["carpet_rooms"].add(rn)
-        return jsonify({"ok": True, "rooms": rooms, "carpet_rooms": list(_state["carpet_rooms"])})
+        return jsonify({"ok": True, **_load_current_map()})
     except Exception as e:
         return jsonify({"ok": False, "msg": str(e)})
 
@@ -1664,6 +1712,7 @@ def api_rooms():
     return jsonify({
         "rooms":        _state["rooms"],
         "carpet_rooms": list(_state["carpet_rooms"]),
+        "revision":     _state.get("rooms_revision"),
     })
 
 
@@ -1779,13 +1828,18 @@ def api_schedule_item(schedule_id):
 def api_clean_rooms():
     if not _state["authed"]:
         return jsonify({"ok": False, "msg": "No autenticado"})
-    data = request.get_json() or {}
-    selected  = data.get("rooms", [])
-    if not selected:
-        return jsonify({"ok": False, "msg": "Ninguna habitación seleccionada"})
-
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "msg": "Selección de ambientes inválida"})
+    selected = data.get("rooms")
+    revision = data.get("map_revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+        return jsonify({"ok": False, "msg": "Actualizá el mapa antes de elegir los ambientes."})
+    if not isinstance(selected, list) or not selected or any(not isinstance(room, str) for room in selected):
+        return jsonify({"ok": False, "msg": "Selección de ambientes inválida"})
+    selected = list(dict.fromkeys(selected))
     try:
-        clean_type = _execute_room_cleaning(selected)
+        clean_type = _execute_room_cleaning(selected, expected_revision=revision)
         mission_id = _create_cleaning_mission(
             "manual", "Limpieza de ambientes", selected,
         )
@@ -2673,7 +2727,7 @@ function switchTab(name){
   document.querySelectorAll('.panel').forEach(p=>{
     p.classList.toggle('active', p.id==='panel-'+name);
   });
-  if(name==='map' && Object.keys(S.rooms).length===0) loadMap();
+  if(name==='map' && !S.mapRevision) loadMap();
   if(name==='schedule') prepareSchedules();
 }
 
@@ -2682,12 +2736,23 @@ async function doRefresh(){
   log('🔄 Actualizando...');
   const d = await api('/api/refresh','POST');
   if(d.ok) updateStatus(d);
-  else log('⚠ '+d.msg);
+  else { showUnreadableStatus(); log('⚠ '+d.msg); }
+}
+
+function showUnreadableStatus(){
+  const mode = document.getElementById('robotMode');
+  mode.textContent = 'Sin estado actualizado';
+  mode.style.color = '#FFAD00';
+  document.getElementById('connDot').style.color = '#FFAD00';
 }
 
 function updateStatus(d){
-  document.getElementById('robotMode').textContent = d.mode_text || '●';
-  document.getElementById('robotMode').style.color = d.mode_color || '#5E7E9A';
+  const mode = document.getElementById('robotMode');
+  const observed = d.observed_at == null ? '' : new Date(d.observed_at*1000).toLocaleTimeString('es-AR');
+  const label = (d.charging === true) ? '🔌 Cargando' : (d.docked === true) ? '🏠 En base' : d.mode_text || 'Desconocido';
+  mode.textContent = d.stale ? ('Sin estado actualizado' + (observed ? ' · última lectura '+observed : '')) : label;
+  mode.title = observed ? 'Última lectura del robot: '+observed : '';
+  mode.style.color = d.stale ? '#FFAD00' : d.mode_color || '#5E7E9A';
   if(d.battery != null){
     document.getElementById('battPct').textContent = d.battery+'%';
     const batt = parseInt(d.battery);
@@ -2696,7 +2761,7 @@ function updateStatus(d){
     document.getElementById('battBar').style.background = color;
     document.getElementById('battPct').style.color = color;
   }
-  document.getElementById('connDot').style.color = '#00C878';
+  document.getElementById('connDot').style.color = d.stale ? '#FFAD00' : '#00C878';
   document.getElementById('connLbl').textContent = d.name||'Conectado';
   if(d.power_mode !== null && d.power_mode !== undefined){
     const names = {1:'eco', 0:'normal', 2:'max'};
@@ -2726,7 +2791,7 @@ function updateStatus(d){
 
 // Auto-refresh every 30 s — llama /api/refresh para actualizar estado del robot
 setInterval(()=>{
-  api('/api/refresh','POST').then(d=>{ if(d.ok) updateStatus(d); });
+  api('/api/refresh','POST').then(d=>{ if(d.ok) updateStatus(d); else showUnreadableStatus(); });
 }, 30000);
 setInterval(loadNotifications, 15000);
 
@@ -2757,8 +2822,12 @@ async function sendCmd(cmd){
   const labels = {start:'Iniciando limpieza...',pause:'Pausando...',dock:'Volviendo a la base...'};
   log('⏳ '+labels[cmd]);
   const d = await api('/api/command/'+cmd,'POST');
-  if(d.ok){ updateStatus(d); log('✓ '+d.mode_text); }
-  else log('⚠ '+d.msg);
+  if(!d.ok){ showUnreadableStatus(); log('⚠ '+d.msg); return; }
+  updateStatus(d);
+  if(cmd==='dock'){
+    if(!d.stale && (d.docked===true || d.charging===true)) log('✓ Llegada a la base confirmada');
+    else log('Orden de regreso enviada; llegada todavía no confirmada.');
+  } else if(!d.stale) log(d.mode_text);
 }
 
 async function setPowerMode(mode){
@@ -2783,7 +2852,11 @@ async function findDevice(){
 async function loadMap(){
   setMapStatus('<span class="spinner"></span> Descargando mapa...');
   const d = await api('/api/map','POST');
-  if(!d.ok){ setMapStatus('⚠ '+d.msg); return; }
+  if(!d.ok){
+    S.mapRevision = null; S.selected.clear(); renderRooms(); updateCleanBtn();
+    document.getElementById('mapStatus').textContent = '⚠ '+d.msg;
+    return;
+  }
 
   // Imagen
   const img = document.createElement('img');
@@ -2794,6 +2867,7 @@ async function loadMap(){
 
   // Habitaciones
   S.rooms  = d.rooms || {};
+  S.mapRevision = d.revision || null;
   S.carpet = new Set(d.carpet_rooms || []);
   S.selected.clear(); S.carpetExcl.clear();
   // Debug: mostrar mapa robot_name → display_name para diagnosticar selección errónea
@@ -2864,7 +2938,7 @@ function updateCleanBtn(){
   // S.carpetExcl es independiente: no afecta si se puede limpiar o no.
   const count = S.selected.size;
   const btn = document.getElementById('cleanBtn');
-  btn.disabled = count === 0;
+  btn.disabled = count === 0 || !S.mapRevision || !!S.roomCommandInFlight;
   btn.textContent = count
     ? `🧹 Limpiar ${count} habitación${count>1?'es':''}`
     : '🧹 Limpiar seleccionadas';
@@ -2873,11 +2947,20 @@ function updateCleanBtn(){
 async function cleanRooms(){
   const rooms      = [...S.selected];
   const carpetExcl = [...S.carpetExcl];
-  if(!rooms.length){ log('⚠ Ninguna habitación seleccionada'); return; }
-  log('🧹 Enviando: '+rooms.join(', '));
-  const d = await api('/api/clean-rooms','POST',{rooms, carpet_excluded: carpetExcl});
-  if(d.ok) log('✓ Robot recibirá: '+(d.cleaning||rooms).join(', '));
-  else log('⚠ '+d.msg);
+  if(!rooms.length || !S.mapRevision || S.roomCommandInFlight) return;
+  S.roomCommandInFlight = true; updateCleanBtn();
+  try{
+    log('🧹 Enviando: '+rooms.join(', '));
+    const d = await api('/api/clean-rooms','POST',{rooms,map_revision:S.mapRevision,carpet_excluded:carpetExcl});
+    if(d.ok) log('Orden enviada para: '+(d.cleaning||rooms).join(', '));
+    else {
+      S.mapRevision = null; S.selected.clear(); renderRooms();
+      document.getElementById('mapStatus').textContent = '⚠ '+d.msg;
+      log('⚠ '+d.msg);
+    }
+  }finally{
+    S.roomCommandInFlight = false; updateCleanBtn();
+  }
 }
 
 function setMapStatus(html){
