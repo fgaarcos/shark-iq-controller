@@ -16,6 +16,7 @@ import json
 import os
 import random
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -76,8 +77,6 @@ _state = {
     "map_ts":  None,         # timestamp de la última carga
     "login_status": "",      # mensaje para la pantalla de login
     "login_in_progress": False,
-    "pkce_verifier": None,   # para OAuth web
-    "pkce_redirect_uri": None,  # redirect URI usado en el último /auth/launch
     "mop_attached": None,    # GET_MopPlateAttached
     "power_mode": None,      # PowerModes: 1=Eco, 0=Normal, 2=Máxima
     "mission_complete": None,
@@ -91,6 +90,9 @@ _state_lock = threading.Lock()
 _schedule_lock = threading.Lock()
 _room_map_lock = threading.RLock()
 _status_read_lock = threading.Lock()
+_oauth_attempts = {}
+OAUTH_TTL_SECONDS = 600
+OAUTH_MAX_PENDING = 128
 STATUS_MAX_AGE_S = 75
 
 # ── Bucle asyncio en hilo secundario ─────────────────────────────────────────
@@ -537,12 +539,66 @@ def _mission_monitor_worker():
 # ── PKCE ─────────────────────────────────────────────────────────────────────
 def _pkce_generate():
     chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-    verifier  = "".join(random.choice(chars) for _ in range(43))
-    state_val = "".join(random.choice(chars) for _ in range(43))
+    verifier  = "".join(secrets.choice(chars) for _ in range(43))
+    state_val = "".join(secrets.choice(chars) for _ in range(43))
     digest    = hashlib.sha256(codecs.encode(verifier, "utf-8")).digest()
     challenge = (base64.b64encode(digest).decode()
                  .replace("+", "-").replace("/", "_").replace("=", "").replace("$", ""))
     return verifier, challenge, state_val
+
+
+def _oauth_prune(now):
+    for key, (_, _, _, expires) in list(_oauth_attempts.items()):
+        if expires <= now:
+            del _oauth_attempts[key]
+
+
+def _start_oauth_attempt():
+    verifier, challenge, state_val = _pkce_generate()
+    owner = session.get("oauth_client")
+    if not owner:
+        owner = secrets.token_urlsafe(24)
+        session["oauth_client"] = owner
+    with _state_lock:
+        now = time.monotonic()
+        _oauth_prune(now)
+        if len(_oauth_attempts) >= OAUTH_MAX_PENDING:
+            raise ValueError("Ya hay varios intentos abiertos. Esperá unos minutos antes de reintentar.")
+        _oauth_attempts[state_val] = (owner, verifier, AUTH0_REDIRECT_URI, now + OAUTH_TTL_SECONDS)
+    return _build_auth_url(verifier, challenge, state_val)
+
+
+def _consume_oauth_attempt(state_val, status):
+    owner = session.get("oauth_client")
+    with _state_lock:
+        _oauth_prune(time.monotonic())
+        attempt = _oauth_attempts.get(state_val) if state_val else None
+        if not owner or attempt is None or not secrets.compare_digest(owner, attempt[0]):
+            raise ValueError("El retorno no corresponde a un intento activo de este navegador. Volvé a iniciar sesión desde el panel.")
+        if _state["login_in_progress"]:
+            raise ValueError("Ya se está validando otro inicio de sesión. Esperá antes de reintentar.")
+        del _oauth_attempts[state_val]
+        _state["login_in_progress"] = True
+        _state["login_status"] = status
+        return attempt[1], attempt[2]
+
+
+def _read_oauth_return(value):
+    if not isinstance(value, str) or not value or len(value) > 8192:
+        raise ValueError("Pegá la dirección completa de retorno de Shark, no la dirección de la página de ingreso.")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        expected = urllib.parse.urlsplit(AUTH0_REDIRECT_URI)
+        if (parsed.scheme, parsed.netloc, parsed.path) != (expected.scheme, expected.netloc, expected.path):
+            raise ValueError
+        params = urllib.parse.parse_qs(parsed.query, max_num_fields=16)
+        code = params.get("code", [])
+        state = params.get("state", [])
+        if len(code) != 1 or len(state) != 1 or params.get("error"):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Eso no es una dirección de retorno válida de Shark. Terminá el ingreso y copiá la URL completa.") from None
+    return code[0], state[0]
 
 
 def _build_auth_url(verifier, challenge, state_val, override_redirect=None):
@@ -1056,25 +1112,14 @@ def auth_status():
 
 
 @app.route("/auth/launch")
-def auth_launch():
-    """Genera PKCE, guarda el verifier y redirige directo al login de Auth0."""
-    verifier, challenge, state_val = _pkce_generate()
-    with _state_lock:
-        _state["pkce_verifier"]     = verifier
-        _state["pkce_redirect_uri"] = AUTH0_REDIRECT_URI
-    auth_url = _build_auth_url(verifier, challenge, state_val)
-    return redirect(auth_url, code=302)
-
-
 @app.route("/auth/launch-fallback")
-def auth_launch_fallback():
-    """Igual que /auth/launch pero usa la URI mobile original (para Firefox)."""
-    verifier, challenge, state_val = _pkce_generate()
-    with _state_lock:
-        _state["pkce_verifier"]     = verifier
-        _state["pkce_redirect_uri"] = AUTH0_REDIRECT_URI
-    auth_url = _build_auth_url(verifier, challenge, state_val)
-    return redirect(auth_url, code=302)
+def auth_launch():
+    try:
+        response = redirect(_start_oauth_attempt(), code=302)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except ValueError as exc:
+        return str(exc), 429
 
 
 @app.route("/auth/callback")
@@ -1101,18 +1146,10 @@ Después copiá la URL que aparece en la barra de Firefox<br>(empieza con <code>
 y pegala en la pestaña principal de Shark IQ.</p>
 </div></body></html>""", 400
 
-    with _state_lock:
-        verifier     = _state.get("pkce_verifier")
-        redirect_uri = _state.get("pkce_redirect_uri") or (request.url_root.rstrip('/') + '/auth/callback')
-        if verifier:
-            _state["pkce_verifier"] = None
-        if _state["login_in_progress"]:
-            return _CALLBACK_WAITING_HTML
-        _state["login_in_progress"] = True
-        _state["login_status"] = "\u23f3 Autenticando..."
-
-    if not verifier:
-        return "<p style='font-family:sans-serif;padding:20px'>Sesi&oacute;n expirada &mdash; cerrá esta pestaña y reintentá</p>", 400
+    try:
+        verifier, redirect_uri = _consume_oauth_attempt(request.args.get("state"), "⏳ Autenticando...")
+    except ValueError as exc:
+        return str(exc), 400
 
     def _do_callback():
         try:
@@ -1131,7 +1168,7 @@ y pegala en la pestaña principal de Shark IQ.</p>
                         token_data = await r.json()
                     id_token = token_data.get("id_token")
                     if not id_token:
-                        raise RuntimeError(f"Sin id_token: {token_data}")
+                        raise RuntimeError("Shark no aceptó esta sesión. Volvé al panel e iniciá un intento nuevo.")
                     ayla_payload = {
                         "app_id": SHARK_APP_ID,
                         "app_secret": SHARK_APP_SECRET,
@@ -1143,7 +1180,7 @@ y pegala en la pestaña principal de Shark IQ.</p>
                                                   "User-Agent": "Mozilla/5.0"}) as r:
                         ayla_data = await r.json()
                     if "access_token" not in ayla_data:
-                        raise RuntimeError(f"Sin access_token: {ayla_data}")
+                        raise RuntimeError("Shark no confirmó la conexión con la cuenta.")
                     return sess, id_token, token_data, ayla_data
                 except Exception:
                     await sess.close()
@@ -1254,44 +1291,24 @@ setTimeout(poll,600);
 
 @app.route("/auth/browser-url")
 def auth_browser_url():
-    """Genera la URL de Auth0 para el flujo OAuth web (cloud)."""
-    verifier, challenge, state_val = _pkce_generate()
-    with _state_lock:
-        _state["pkce_verifier"] = verifier
-    auth_url = _build_auth_url(verifier, challenge, state_val)
-    return jsonify({"ok": True, "url": auth_url})
+    try:
+        response = jsonify({"ok": True, "url": _start_oauth_attempt()})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except ValueError as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 429
 
 
 @app.route("/auth/browser-code", methods=["POST"])
 def auth_browser_code():
-    """Recibe la URL de redirección copiada del navegador y completa el login."""
-    if _state["login_in_progress"]:
-        return jsonify({"ok": False, "msg": "Login ya en progreso"})
-
-    data = request.get_json(force=True) or {}
-    redirect_url = (data.get("redirect_url") or "").strip()
-
-    verifier = _state.get("pkce_verifier")
-    if not verifier:
-        return jsonify({"ok": False, "msg": "Sesión expirada — obtené una nueva URL."})
-
-    # Extraer code de la URL de redirección (esquema com.sharkninja.shark://...?code=...)
-    code = None
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "msg": "Pegá la dirección de retorno de Shark."}), 400
     try:
-        if "?" in redirect_url:
-            query_str = redirect_url.split("?", 1)[1]
-            params = urllib.parse.parse_qs(query_str)
-            code = params.get("code", [None])[0]
-    except Exception:
-        pass
-
-    if not code:
-        return jsonify({"ok": False, "msg": "URL inválida — no se encontró el código. Copiá la URL completa."})
-
-    with _state_lock:
-        _state["login_in_progress"] = True
-        _state["login_status"] = "⏳ Autenticando con Shark..."
-        _state["pkce_verifier"] = None
+        code, state_val = _read_oauth_return(data.get("redirect_url"))
+        verifier, redirect_uri = _consume_oauth_attempt(state_val, "⏳ Autenticando con Shark...")
+    except ValueError as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 400
 
     def _do_web():
         try:
@@ -1303,14 +1320,14 @@ def auth_browser_code():
                         "grant_type": "authorization_code",
                         "client_id": AUTH0_CLIENT_ID,
                         "code": code,
-                        "redirect_uri": AUTH0_REDIRECT_URI,
+                        "redirect_uri": redirect_uri,
                         "code_verifier": verifier,
                     }
                     async with sess.post(AUTH0_TOKEN_URL, json=token_payload) as r:
                         token_data = await r.json()
                     id_token = token_data.get("id_token")
                     if not id_token:
-                        raise RuntimeError(f"Sin id_token: {token_data}")
+                        raise RuntimeError("Shark no aceptó esta sesión. Volvé al panel e iniciá un intento nuevo.")
                     ayla_payload = {
                         "app_id": SHARK_APP_ID,
                         "app_secret": SHARK_APP_SECRET,
@@ -1322,7 +1339,7 @@ def auth_browser_code():
                                                   "User-Agent": "Mozilla/5.0"}) as r:
                         ayla_data = await r.json()
                     if "access_token" not in ayla_data:
-                        raise RuntimeError(f"Sin access_token: {ayla_data}")
+                        raise RuntimeError("Shark no confirmó la conexión con la cuenta.")
                     return sess, id_token, token_data, ayla_data
                 except Exception:
                     await sess.close()
@@ -2141,7 +2158,7 @@ LOGIN_HTML = """<!DOCTYPE html>
   <div id="step-paste" style="display:none">
     <p style="font-size:13px;font-weight:700;color:#E8F3FF;margin-bottom:10px;text-align:center">Login desde PC (Chrome o Firefox)</p>
     <ol class="steps">
-      <li>Abrí <a href="/auth/launch" target="_blank" rel="noopener" id="sharkLoginLink">este link en tu PC ↗</a><br><span style="font-size:11px;color:#3A5770">en Chrome o Firefox — en la PC, no en el celular</span></li>
+      <li>Usá la pestaña de Shark que se acaba de abrir. Si queda en blanco, cerrá solo esa pestaña y elegí «Volver» para iniciar otro intento.</li>
       <li>Iniciá sesión con tu cuenta Shark</li>
       <li>El navegador mostrará un error “no se puede abrir” &mdash; <strong style="color:#E8F3FF">copiá la URL completa</strong> de la barra de direcciones<br><span style="font-size:11px;color:#3A5770">(empieza con com.sharkninja.shark://...)</span></li>
       <li>Pegala acá:</li>
@@ -2225,8 +2242,6 @@ function onLaunchClick(e){
   // El <a href="/auth/launch" target="_blank"> navega nativamente — solo actualizar UI
   document.getElementById('webBtn').style.pointerEvents = 'none';
   document.getElementById('webBtn').style.opacity = '0.5';
-  const loginLink = document.getElementById('sharkLoginLink');
-  if(loginLink) loginLink.href = '/auth/launch';
   document.getElementById('step-launch').style.display = 'none';
   document.getElementById('step-paste').style.display = 'block';
   setStatus('', '');
