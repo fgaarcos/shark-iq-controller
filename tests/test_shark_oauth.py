@@ -74,3 +74,26 @@ class OAuthTests(unittest.TestCase):
         self.begin()
         self.assertEqual(self.client.get("/auth/callback?code=fake").status_code,400)
         self.assertFalse(web._state["login_in_progress"])
+
+    def test_cloud_login_uses_same_tab_and_has_an_explicit_return_form(self):
+        import re
+        with patch.object(web, "CLOUD", "railway"):
+            initial = self.client.get("/login")
+            start_page = initial.get_data(as_text=True)
+            self.assertEqual(initial.status_code, 200)
+            self.assertRegex(start_page, r'<a href="/login\?paso=retorno"[^>]*>\s*🔐 Iniciar sesión con Shark')
+            self.assertNotIn('id="redirectUrlInp"', start_page)
+            resume_page = self.client.get("/login?paso=retorno").get_data(as_text=True)
+            link = re.search(r'<a href="/auth/launch"[^>]*>', resume_page)
+            self.assertIsNotNone(link)
+            self.assertNotIn('target=', link[0])
+            self.assertIn('Conectar con la dirección de retorno', resume_page)
+        state, _ = self.begin()
+        self.assertEqual(self.complete(state).status_code, 200)
+
+    def test_provider_error_offers_panel_without_reflecting_provider_text(self):
+        r = self.client.get("/auth/callback?error=denied&error_description=SIMULATED_MESSAGE")
+        self.assertEqual(r.status_code, 400)
+        body = r.get_data(as_text=True)
+        self.assertIn("Volver al panel", body)
+        self.assertNotIn("SIMULATED_MESSAGE", body)

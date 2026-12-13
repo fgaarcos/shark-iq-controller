@@ -917,6 +917,7 @@ def login_page():
     resp = make_response(render_template_string(LOGIN_HTML,
         status=_state["login_status"],
         in_progress=False,
+        resume=request.args.get("paso") == "retorno",
         is_cloud=bool(CLOUD)))   # nunca auto-arrancar
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Pragma"] = "no-cache"
@@ -1111,8 +1112,8 @@ def auth_status():
     })
 
 
-@app.route("/auth/launch")
 @app.route("/auth/launch-fallback")
+@app.route("/auth/launch")
 def auth_launch():
     try:
         response = redirect(_start_oauth_attempt(), code=302)
@@ -1120,6 +1121,9 @@ def auth_launch():
         return response
     except ValueError as exc:
         return str(exc), 429
+    except (NameError, AttributeError):
+        app.logger.warning("No se pudo preparar la conexión oficial de Shark")
+        return "El panel no pudo preparar el ingreso de Shark. Volvé al panel; no cambies tu contraseña.", 503
 
 
 @app.route("/auth/callback")
@@ -1129,22 +1133,11 @@ def auth_callback():
     code  = request.args.get("code")
 
     if error or not code:
-        msg = request.args.get("error_description", error or "No se recibió código")
-        fallback_url = request.url_root.rstrip('/') + '/auth/launch-fallback'
-        return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Shark IQ</title>
-<style>*{{box-sizing:border-box;margin:0;padding:0}}body{{background:#070D18;color:#E8F3FF;
-font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;
-min-height:100vh;padding:20px}}.c{{background:#0C1520;border:1px solid #1B2C40;border-radius:16px;
-padding:32px 24px;max-width:380px;text-align:center}}a{{color:#2896FF}}code{{color:#AAD4FF;
-font-size:11px}}</style></head><body><div class="c">
-<p style="font-size:28px;margin-bottom:10px">&#10060;</p>
-<p style="font-weight:700;margin-bottom:8px">Auth0 no aceptó la redirecci&oacute;n</p>
-<p style="color:#5E7E9A;font-size:13px;margin-bottom:16px">{msg}</p>
-<p style="font-size:13px;color:#5E7E9A">Cerrá esta pestaña, abrí <strong>Firefox</strong>
-y andá a:<br><a href="{fallback_url}" target="_blank" style="font-size:12px">/auth/launch-fallback</a><br><br>
-Después copiá la URL que aparece en la barra de Firefox<br>(empieza con <code>com.sharkninja.shark://</code>)
-y pegala en la pestaña principal de Shark IQ.</p>
-</div></body></html>""", 400
+        return render_template_string(
+            "<!doctype html><meta charset=utf-8><title>Ingreso de Shark</title>"
+            "<p>Shark no completó el inicio de sesión. No se conectó ninguna cuenta.</p>"
+            '<a href="{{ return_url }}">Volver al panel</a>', return_url=url_for('login_page', paso='retorno')
+        ), 400
 
     try:
         verifier, redirect_uri = _consume_oauth_attempt(request.args.get("state"), "⏳ Autenticando...")
@@ -2124,15 +2117,13 @@ LOGIN_HTML = """<!DOCTYPE html>
 
 {% if is_cloud %}
   <!-- ── MODO CLOUD: OAuth web ── -->
+  {% if not resume %}
   <div id="step-launch">
-    <a href="/auth/launch" target="_blank" rel="noopener"
-       class="btn btn-primary" id="webBtn"
-       onclick="onLaunchClick(event)"
+    <a href="{{ url_for('login_page', paso='retorno') }}" class="btn btn-primary"
        style="display:block;text-decoration:none;text-align:center">
       🔐 Iniciar sesión con Shark
     </a>
-    <p class="hint" style="text-align:center">Se abrirá la página oficial de Shark en una nueva pestaña.<br>
-      <strong style="color:#FFD700">Si estás en el celular, hacé esto desde una PC.</strong></p>
+    <p class="hint" style="text-align:center">El ingreso oficial se abre en la misma pestaña, sin ventanas emergentes.</p>
 
     <div class="divider">o</div>
     <button class="btn-ghost" onclick="toggleEmail()">📧 Intentar con email</button>
@@ -2154,23 +2145,25 @@ LOGIN_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Paso 2: pegar URL -->
-  <div id="step-paste" style="display:none">
-    <p style="font-size:13px;font-weight:700;color:#E8F3FF;margin-bottom:10px;text-align:center">Login desde PC (Chrome o Firefox)</p>
-    <ol class="steps">
-      <li>Usá la pestaña de Shark que se acaba de abrir. Si queda en blanco, cerrá solo esa pestaña y elegí «Volver» para iniciar otro intento.</li>
-      <li>Iniciá sesión con tu cuenta Shark</li>
-      <li>El navegador mostrará un error “no se puede abrir” &mdash; <strong style="color:#E8F3FF">copiá la URL completa</strong> de la barra de direcciones<br><span style="font-size:11px;color:#3A5770">(empieza con com.sharkninja.shark://...)</span></li>
-      <li>Pegala acá:</li>
-    </ol>
-    <textarea class="field" id="redirectUrlInp" rows="3"
+  {% else %}
+  <div id="step-paste">
+    <p style="font-size:13px;font-weight:700;margin-bottom:8px">Conectar Shark</p>
+    <a href="{{ url_for('auth_launch') }}" class="btn btn-primary"
+       style="display:block;text-decoration:none;text-align:center">
+       Abrir Shark en esta pestaña
+    </a>
+    <p class="hint">Iniciá sesión en Shark. Si devuelve una dirección <code>com.sharkninja.shark://…</code>,
+    copiala, volvé a esta pantalla con Atrás y pegala abajo. No compartas esa dirección.</p>
+    <label for="redirectUrlInp" class="hint">Dirección de retorno de Shark</label>
+    <textarea class="field" id="redirectUrlInp" rows="3" autocomplete="off" spellcheck="false"
       placeholder="com.sharkninja.shark://..."
       oninput="document.getElementById('continueBtn').disabled=!this.value.trim()"></textarea>
     <button class="btn btn-primary" id="continueBtn" onclick="submitCode()" disabled>
-      Continuar →
+      Conectar con la dirección de retorno
     </button>
-    <button class="btn-ghost" style="margin-top:6px" onclick="resetOAuth()">← Volver</button>
+    <a class="btn-ghost" href="{{ url_for('login_page') }}">← Volver</a>
   </div>
+  {% endif %}
 
 {% else %}
   <!-- ── MODO LOCAL: navegador del PC ── -->
